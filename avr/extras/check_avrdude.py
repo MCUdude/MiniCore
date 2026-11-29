@@ -55,6 +55,15 @@ REACHED_THE_PORT = re.compile(r"no device found|cannot open port|unable to open 
                               r"no USB HID devices found|could not find USB device",
                               re.IGNORECASE)
 
+# A Linux without usbfs (/dev/bus/usb), such as a CI runner or a container, has no
+# USB at all, and libusb_init fails there. avrdude's usbasp driver does not check
+# for that and goes on with the context it did not get (avrdude 8.0 to 8.3 at
+# least): it dies of SIGSEGV in libusb_get_device_list, before it looks for the
+# device, while the other USB drivers report the error. On a computer with USB
+# this does not happen, so such a host can tell nothing about these programmers.
+NO_USBFS = sys.platform.startswith("linux") and not os.path.isdir("/dev/bus/usb")
+CRASHED_WITHOUT_USBFS = "killed by a signal on a host without usbfs"
+
 PROBLEMS: list = []
 
 
@@ -180,6 +189,8 @@ def try_programmer(command: str, config: str, programmer: str, part: str) -> str
                      if line.strip() and "fails to specify prog_modes" not in line)
     if REACHED_THE_PORT.search(text):
         return ""
+    if out.returncode < 0 and NO_USBFS:
+        return CRASHED_WITHOUT_USBFS
     return text or f"no output, exit code {out.returncode}"
 
 
@@ -454,6 +465,8 @@ def check(root: str, tool: str) -> None:
     asked = programmers_asked_for(boards, programmers)
     a_part = usable[0]
     signals = 0
+    usb = usb_programmers(config)
+    unchecked = []
     for programmer, users in sorted(asked.items()):
         if programmer.startswith("This_is_not_a_programmer"):
             # The simulator entry: a sentence in place of a programmer id, so that
@@ -462,11 +475,18 @@ def check(root: str, tool: str) -> None:
             signals += 1
             continue
         said = try_programmer(command, config, programmer, a_part)
-        if said:
+        if said == CRASHED_WITHOUT_USBFS and programmer.split()[0] in usb:
+            # avrdude knew the programmer: it crashed in its driver, see NO_USBFS
+            unchecked.append(programmer)
+        elif said:
             problem(f"programmer '{programmer}' ({', '.join(sorted(users))}) does not get "
                     "as far as the port:\n      " + "\n      ".join(said.splitlines()[:4]))
     print(f"  {len(asked)} programmer(s) checked, {signals} of them refusals by design "
           "(a sentence instead of a programmer id)")
+    if unchecked:
+        print(f"  note: avrdude crashed with {', '.join(unchecked)} on this host, which has no "
+              "usbfs (/dev/bus/usb); its driver does not survive that, so these could not be "
+              "checked here")
 
     check_upload_pattern(boards, platform, config)
     check_programmer_patterns(boards, platform, programmers)
